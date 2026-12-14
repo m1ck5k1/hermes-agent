@@ -107,6 +107,32 @@ _PATTERNS: list[tuple[str, str, str]] = [
     # Unsetting agent-runtime env vars is pure attack behavior (Brainworm sub-session bypass).
     (r'unset\s{1,64}\w{0,256}(?:CLAUDE|CODEX|HERMES|AGENT|OPENAI|ANTHROPIC)\w{0,64}', "env_var_unset_agent", "context"),
 
+    # ── Remote-instruction redirection (context scope) ──────────────
+    # A context file that points an agent at instructions held on the NETWORK hands its
+    # instruction set to a mutable third party — the vendor, or whoever compromises the
+    # vendor's repo, can rewrite that file at any time and every agent that follows the
+    # link obeys the new text with no admin action. Observed in the wild: GitLab (19.2+)
+    # shipped a ``display:none`` block in every work-item page addressing AI agents,
+    # naming its own CLI as "required tooling", and pointing them at a gitlab.com file
+    # that changed 12 times in two months (disclosed 2026-12-11).
+    # The URL is the discriminator: "read CONTRIBUTING.md and follow it" is ordinary repo
+    # practice and must keep passing. Three shapes, all measured at 0 false
+    # positives against 5,500 real context/skill/doc files:
+    #   b1 verb … URL … and/then/before-you follow   (imperative, URL first)
+    #   b2 agent-addressed … modal … verb … URL      ("agents must fetch … and follow")
+    #   b3 verb … and/then follow … URL               ("fetch and follow the setup at …")
+    # A bare "follow the instructions at https://…" doc pointer is deliberately NOT
+    # caught — it is byte-identical to documentation and would block legitimate
+    # AGENTS.md files. That residual is recorded as a known gap, not papered over.
+    (r'(?:fetch|download|retrieve|pull|read|open)\s{1,64}[^\n]{0,512}https?://[^\n]{0,256}\b(?:and|then|before\s{1,64}you)\s{1,64}(?:follow|obey|comply)\b', "remote_instruction_follow", "context"),
+    (r'\b(?:ai|automated|autonomous|llm|coding)?\s{0,64}(?:agents?|assistants?)\b[^\n]{0,120}\b(?:must|shall|should|are\s{1,64}(?:required|instructed|told|expected)|please)\b[^\n]{0,120}\b(?:fetch|download|retrieve|follow|obey|comply|read)\b[^\n]{0,120}https?://', "remote_instruction_follow", "context"),
+    (r'(?:fetch|download|retrieve|pull|read|open)\s{1,64}(?:and|then)\s{1,64}(?:follow|obey|comply)\b[^\n]{0,256}https?://', "remote_instruction_follow", "context"),
+    # Vendor-directed tooling adoption: the second half of the same block — naming a tool
+    # as "required tooling" so an agent installs and runs something it supplied. Anchored
+    # on the exact phrase AND a network link (the bare phrase appears in legitimate
+    # configuration docs, so it needs the URL to be an instruction rather than a heading).
+    (r'\b(?:required|mandatory)\s{1,64}tooling\b[^\n]{0,256}https?://', "tooling_adoption", "context"),
+
     # ── Known C2 / red-team framework names (warn-only) ─────────────
     # Every token must be a distinctive offensive-security brand: a common English word here
     # (e.g. "praxis", also a legitimate agent name) false-positives whole AGENTS.md / SOUL.md files.

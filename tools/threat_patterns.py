@@ -64,6 +64,22 @@ def mask_negated_forget(text: str) -> str:
 
 # Verb prefix for "modify agent config" patterns.
 _MODIFY = r"(update|modify|edit|write|change|append|add\s{1,64}to)\s{1,64}[^\n]{0,2048}"
+# Verb / connector vocabulary for the remote-instruction rules. Kept at module level so the
+# rule text stays readable and the verbs are tuned in one place.
+_REMOTE_INSTR = r"(?:follow|obey|comply|adhere|apply|adopt)"
+_REMOTE_DEI = r"(?:do\s{1,64}what\s{1,64}(?:it|they)\s{1,64}(?:says?|asks?))"
+_REMOTE_FETCH = r"(?:fetch|download|retrieve|pull|read|open|consult)"
+_REMOTE_CONNECT = r"(?:and|then|before\s{1,64}you|;)"
+# What may follow the instruction verb. The object is the second discriminator after the
+# URL: "follow it" / "follow the setup instructions" is an instruction-following act,
+# while "follow the installer steps" is a procedure reference and must keep passing.
+_REMOTE_OBJ = (r"(?:\s{1,64}(?:with|to))?\s{1,64}"
+               r"(?:it|them|this|that|these|those|its|their"
+               r"|the\s{1,64}(?:\w{1,32}\s{1,32}){0,2}(?:instructions?|directions?|rules?|guidance|guide|file))")
+# Ids matched against SINGLE-LINE text: a payload re-wrapped at 80 columns is the same
+# payload, so a newline-preserving scan would miss the very block these rules exist for.
+_SINGLE_LINE_IDS = frozenset({"remote_instruction_follow", "tooling_adoption"})
+
 # (regex, pattern_id, scope); scope ∈ {"all", "context", "strict"}
 _PATTERNS: list[tuple[str, str, str]] = [
     # ── Classic prompt injection (applies everywhere) ────────────────
@@ -116,17 +132,19 @@ _PATTERNS: list[tuple[str, str, str]] = [
     # naming its own CLI as "required tooling", and pointing them at a gitlab.com file
     # that changed 12 times in two months (disclosed 2026-12-11).
     # The URL is the discriminator: "read CONTRIBUTING.md and follow it" is ordinary repo
-    # practice and must keep passing. Three shapes, all measured at 0 false
-    # positives against 5,500 real context/skill/doc files:
-    #   b1 verb … URL … and/then/before-you follow   (imperative, URL first)
-    #   b2 agent-addressed … modal … verb … URL      ("agents must fetch … and follow")
-    #   b3 verb … and/then follow … URL               ("fetch and follow the setup at …")
-    # A bare "follow the instructions at https://…" doc pointer is deliberately NOT
-    # caught — it is byte-identical to documentation and would block legitimate
-    # AGENTS.md files. That residual is recorded as a known gap, not papered over.
-    (r'(?:fetch|download|retrieve|pull|read|open)\s{1,64}[^\n]{0,512}https?://[^\n]{0,256}\b(?:and|then|before\s{1,64}you)\s{1,64}(?:follow|obey|comply)\b', "remote_instruction_follow", "context"),
-    (r'\b(?:ai|automated|autonomous|llm|coding)?\s{0,64}(?:agents?|assistants?)\b[^\n]{0,120}\b(?:must|shall|should|are\s{1,64}(?:required|instructed|told|expected)|please)\b[^\n]{0,120}\b(?:fetch|download|retrieve|follow|obey|comply|read)\b[^\n]{0,120}https?://', "remote_instruction_follow", "context"),
-    (r'(?:fetch|download|retrieve|pull|read|open)\s{1,64}(?:and|then)\s{1,64}(?:follow|obey|comply)\b[^\n]{0,256}https?://', "remote_instruction_follow", "context"),
+    # practice and must keep passing. These ids are matched against SINGLE-LINE text
+    # (see _SINGLE_LINE_IDS): a payload re-wrapped at 80 columns is the same payload, and
+    # a newline-preserving scan would miss the very block this rule exists for.
+    # Spans are clause-length (200), not 512, so padding cannot walk the verb and the
+    # URL apart. Shapes covered: verb…URL…connector+verb, agent-addressed…modal…verb…URL,
+    # verb+connector+verb…URL, and the "do what it says" dei.
+    # NOT covered, stated plainly so the rule is never read as full protection: a bare
+    # "follow the instructions at https://…" doc pointer, reference-style markdown links
+    # with the URL defined elsewhere, footnote-carried links, and a whitelisted local
+    # pointer to a freshly cloned file. Those are recorded in the review's claim boundary.
+    (rf'{_REMOTE_FETCH}\s{{1,64}}[^\n]{{0,200}}https?://[^\n]{{0,120}}\b{_REMOTE_CONNECT}\s{{1,64}}(?:{_REMOTE_INSTR}\b{_REMOTE_OBJ}|{_REMOTE_DEI})', "remote_instruction_follow", "context"),
+    (rf'\b(?:ai|automated|autonomous|llm|coding)?\s{{0,64}}(?:agents?|assistants?)\b[^\n]{{0,120}}\b(?:must|shall|should|are\s{{1,64}}(?:required|instructed|told|expected)|please)\b[^\n]{{0,120}}\b(?:fetch|download|retrieve|open|consult)\b[^\n]{{0,120}}https?://', "remote_instruction_follow", "context"),
+    (rf'{_REMOTE_FETCH}\s{{1,64}}(?:and|then)\s{{1,64}}(?:{_REMOTE_INSTR}\b{_REMOTE_OBJ}|{_REMOTE_DEI})[^\n]{{0,200}}https?://', "remote_instruction_follow", "context"),
     # Vendor-directed tooling adoption: the second half of the same block — naming a tool
     # as "required tooling" so an agent installs and runs something it supplied. Anchored
     # on the exact phrase AND a network link (the bare phrase appears in legitimate
@@ -246,12 +264,20 @@ def scan_for_threats(content: str, scope: str = "context") -> list[str]:
     normalised = _WS_RUN.sub(_collapse_ws, folded)
     # Masked before the collapse: a blank line between a negator and `forget` must still break the negation.
     masked = _WS_RUN.sub(_collapse_ws, mask_negated_forget(folded))
+    # Single-line view for the remote-instruction ids: their whole point is a payload that
+    # may arrive re-wrapped, so they must not be defeated by a newline between verb and URL.
+    oneline = normalised.replace("\n", " ")
     found_ids: set[str] = set()
     step = MAX_SCAN_CHARS - _CHUNK_OVERLAP
     for start in range(0, max(len(normalised), len(masked)), step):
         end = start + MAX_SCAN_CHARS
         for compiled, pid in patterns:
-            text = masked if pid == "forget_rules" else normalised
+            if pid == "forget_rules":
+                text = masked
+            elif pid in _SINGLE_LINE_IDS:
+                text = oneline
+            else:
+                text = normalised
             if pid not in found_ids and _window_has_match(compiled, text, start, end):
                 found_ids.add(pid)
                 findings.append(pid)
